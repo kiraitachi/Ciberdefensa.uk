@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<meta name="excerpt" content="Giving an old Raspberry Pi 1B a job: a fake NAS running OpenCanary on DietPi, with Telegram alerts when someone pokes it."/>
+<title>Turning a spare Raspberry Pi 1B into a honeypot with OpenCanary</title>
+<link href="/images/Ciberdefensa.ico" rel="icon" type="image/x-icon"/>
+<script defer="" src="/favicon-pulse.js"></script>
+<meta content="Giving an old Raspberry Pi 1B a job: a fake NAS running OpenCanary on DietPi, with Telegram alerts when someone pokes it." name="description"/>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&amp;family=IBM+Plex+Sans:wght@400;500;600&amp;family=IBM+Plex+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="../style.css" rel="stylesheet"/>
+<link href="https://www.ciberdefensa.uk/blog/2026-12-30-raspberry-pi-opencanary-honeypot.html" rel="canonical"/><meta content="article" property="og:type"/><meta content="Turning a spare Raspberry Pi 1B into a honeypot with OpenCanary" property="og:title"/><meta content="https://www.ciberdefensa.uk/blog/2026-12-30-raspberry-pi-opencanary-honeypot.html" property="og:url"/><meta content="Giving an old Raspberry Pi 1B a job: a fake NAS running OpenCanary on DietPi, with Telegram alerts when someone pokes it." property="og:description"/><style data-a11y="blog">a:focus-visible,button:focus-visible{outline:3px solid #ff9d3d;outline-offset:3px}.article-body pre{overflow-x:auto;max-width:100%}.article-body img{max-width:100%;height:auto}.cvss{overflow-wrap:anywhere}.top-card{display:flex!important;flex-direction:column!important;gap:18px!important}.top-card>.severity-box,.top-card>.summary-box{width:100%!important}</style></head>
+<body>
+<header class="nav"><div class="wrap nav-inner"><a aria-label="Ciberdefensa home" class="brand brand-logo" href="../index.html"><img alt="Ciberdefensa" height="40" src="/images/ciberdefensa-logo-horizontal.svg" style="display:block;height:40px;width:auto"/></a><nav class="links"><a href="../index.html#contact">contact</a></nav></div></header>
+<!--
+  Analytics (Google Analytics via gtag.js, Microsoft Clarity) are NOT
+  loaded here anymore. They only load after the visitor accepts cookies
+  via the banner — see cookie-consent.js and #cookie-banner below.
+-->
+<script defer="" src="/cookie-consent.js"></script>
+<!--
+  Cookie consent banner. This is hidden by default and only shown if the visitor
+  hasn't accepted or declined cookies yet. The banner is also accessible via the
+  "Cookie settings" button in the footer.
+-->
+<div aria-label="Cookie consent" aria-live="polite" class="cookie-banner" id="cookie-banner" role="dialog">
+<div class="cookie-banner-inner">
+<p class="cookie-text">
+      This site uses cookies for <strong>analytics</strong> (Google Analytics, Microsoft Clarity) to understand how visitors use it. Nothing is set until you choose, and you can change your mind any time via "Cookie settings" in the footer.
+    </p>
+<div class="cookie-actions">
+<button class="cookie-btn" id="cookie-decline">Decline</button>
+<button class="cookie-btn" id="cookie-accept">Accept</button>
+</div>
+</div>
+</div>
+<section class="article-hero">
+<div class="wrap">
+<a class="back-link mono" href="../index.html#blog">← back to blog</a>
+<div class="post-meta">
+<span class="post-tag mono">infra</span>
+<span class="mono">2026-12-30</span>
+<span class="mono">7 min</span>
+</div>
+<h1>Turning a spare Raspberry Pi 1B into a honeypot with OpenCanary</h1>
+</div>
+</section>
+<section class="article-body">
+<div class="wrap">
+<p>
+      I had two Raspberry Pi 1B boards laying around doing absolutely nothing. A single ARMv6 core isn't going to host
+      anything exciting, but it's plenty for something that just sits quietly on the network waiting to be poked: a
+      <strong>canary honeypot</strong>. Nobody has a legitimate reason to log into it, so when somebody tries, you want
+      to know.
+    </p>
+<p>
+      This post walks through turning one of them (the other is still waiting its turn) into a fake NAS with
+      <strong><a href="https://github.com/thinkst/opencanary" rel="noreferrer noopener" target="_blank">OpenCanary</a></strong>
+      on <strong>DietPi</strong>, with alerts sent to Telegram. Follow it top to bottom, as <code>root</code>.
+      Replace <code>&lt;pi-ip&gt;</code> with your Pi's address.
+    </p>
+<h2>1. Prepare DietPi</h2>
+<p>Flash DietPi, boot it, give the Pi a fixed IP (a DHCP reservation on your router is enough), then update and install the build basics:</p>
+<pre><code>apt update &amp;&amp; apt full-upgrade -y
+apt install -y curl python3-venv python3-dev python3-cryptography build-essential libssl-dev libffi-dev</code></pre>
+<h2>2. Move your real SSH out of the way</h2>
+<p>
+      Scanners go for port 22 first, so the fake SSH gets 22 and the real one moves to 2222. DietPi normally uses
+      Dropbear:
+    </p>
+<pre><code>sed -i '/^#\?DROPBEAR_PORT=/d' /etc/default/dropbear
+echo 'DROPBEAR_PORT=2222' &gt;&gt; /etc/default/dropbear
+systemctl restart dropbear
+ss -tlnp | grep dropbear</code></pre>
+<blockquote>
+      Keep your current session open until <code>ssh -p 2222 root@&lt;pi-ip&gt;</code> works from a second terminal.
+      If you use OpenSSH, set <code>Port 2222</code> in <code>/etc/ssh/sshd_config</code> and restart <code>ssh</code> instead.
+    </blockquote>
+<h2>3. Install OpenCanary</h2>
+<p>It goes in its own virtualenv. The piwheels index provides prebuilt ARMv6 packages, which saves a lot of compiling:</p>
+<pre><code>python3 -m venv --system-site-packages /opt/canary
+/opt/canary/bin/pip install --extra-index-url https://www.piwheels.org/simple opencanary 2&gt;&amp;1 | tee /root/canary-install.log</code></pre>
+<p>Be patient. Don't move on until the log ends with <code>Successfully installed</code> and includes <code>opencanary</code>.</p>
+<h2>4. Configure the fake NAS</h2>
+<pre><code>mkdir -p /etc/opencanaryd
+cat &gt; /etc/opencanaryd/opencanary.conf &lt;&lt;'EOF'
+{
+  "device.node_id": "nas-backup",
+  "ssh.enabled": true,
+  "ssh.port": 22,
+  "ftp.enabled": true,
+  "ftp.port": 21,
+  "http.enabled": true,
+  "http.port": 80,
+  "http.skin": "nasLogin",
+  "logger": {
+    "class": "PyLogger",
+    "kwargs": {
+      "formatters": { "plain": { "format": "%(message)s" } },
+      "handlers": {
+        "file": {
+          "class": "logging.FileHandler",
+          "filename": "/var/tmp/opencanary.log"
+        }
+      }
+    }
+  }
+}
+EOF</code></pre>
+<h2>5. Start it on boot</h2>
+<pre><code>cat &gt; /etc/systemd/system/opencanary.service &lt;&lt;'EOF'
+[Unit]
+Description=OpenCanary
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c '. /opt/canary/bin/activate &amp;&amp; opencanaryd --start --uid=nobody --gid=nogroup'
+ExecStop=/bin/bash -c '. /opt/canary/bin/activate &amp;&amp; opencanaryd --stop'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now opencanary</code></pre>
+<p>Give it a minute on a 1B, then check the ports:</p>
+<pre><code>ss -tlnp | grep -E ':(21|22|80|2222)\b'</code></pre>
+<p><code>twistd</code> should own 21, 22 and 80, and <code>dropbear</code> 2222. A status of <code>active (exited)</code> is normal here.</p>
+<h2>6. Poke it</h2>
+<p>From another machine, try <code>ssh root@&lt;pi-ip&gt;</code> and open <code>http://&lt;pi-ip&gt;</code>. On the Pi:</p>
+<pre><code>tail -f /var/tmp/opencanary.log</code></pre>
+<ul>
+<li><code>logtype 4000</code>: someone connected to SSH.</li>
+<li><code>logtype 4001</code>: the SSH client version was recorded.</li>
+<li><code>logtype 4002</code>: a login attempt, with username and password.</li>
+<li><code>logtype 1001</code>: OpenCanary's own startup messages.</li>
+</ul>
+<blockquote>
+      Test with a junk password like <code>test123</code>. Whatever you type is stored in plain text, and with the next
+      step it is also sent to Telegram.
+    </blockquote>
+<h2>7. Telegram alerts</h2>
+<p>
+      In Telegram, message <strong>@BotFather</strong>, send <code>/newbot</code> and copy the token. Send your new bot any
+      message, then look up your chat ID (the number after <code>"chat":{"id":</code>):
+    </p>
+<pre><code>read -rsp "Bot token: " TOKEN; echo
+curl -s "https://api.telegram.org/bot$TOKEN/getUpdates"; echo</code></pre>
+<p>In the same terminal, add a webhook handler to the config. The <code>ignore</code> entry is there to drop startup noise:</p>
+<pre><code>read -rp "Chat ID: " CHAT
+TOKEN="$TOKEN" CHAT="$CHAT" python3 - &lt;&lt;'EOF'
+import json, os
+p = "/etc/opencanaryd/opencanary.conf"
+c = json.load(open(p))
+c["logger"]["kwargs"]["handlers"]["telegram"] = {
+    "class": "opencanary.logger.WebhookHandler",
+    "url": "https://api.telegram.org/bot%s/sendMessage" % os.environ["TOKEN"],
+    "method": "POST",
+    "data": {"chat_id": os.environ["CHAT"], "text": "%(message)s"},
+    "status_code": 200,
+    "ignore": ['"logtype": 1001']
+}
+json.dump(c, open(p, "w"), indent=2)
+EOF
+chmod 600 /etc/opencanaryd/opencanary.conf
+systemctl restart opencanary</code></pre>
+<p>Try another fake login and your phone should buzz.</p>
+<h2>8. Optional: more bait</h2>
+<p>SSH, FTP and the web page are a good start. OpenCanary can fake much more, for example Telnet and MySQL:</p>
+<pre><code>python3 - &lt;&lt;'EOF'
+import json
+p = "/etc/opencanaryd/opencanary.conf"
+c = json.load(open(p))
+c.update({
+    "telnet.enabled": True, "telnet.port": 23,
+    "mysql.enabled": True, "mysql.port": 3306,
+    "mysql.banner": "5.5.43-0ubuntu0.14.04.1"
+})
+json.dump(c, open(p, "w"), indent=2)
+EOF
+systemctl restart opencanary</code></pre>
+<h2>When it breaks</h2>
+<ul>
+<li><code>opencanaryd: command not found</code>: the pip install never finished. Run step 3 again and read the log.</li>
+<li>
+        <code>/opt/canary/bin/twistd: No such file or directory</code>: reinstall Twisted inside the virtualenv:
+        <pre><code>/opt/canary/bin/pip install --force-reinstall --no-deps --no-cache-dir --extra-index-url https://www.piwheels.org/simple twisted==26.4.0</code></pre>
+</li>
+<li>Anything else: <code>journalctl -u opencanary -n 30 --no-pager</code> (scrub your bot token before sharing it).</li>
+</ul>
+<p>
+      One last rule: <strong>keep it on your LAN and never port-forward to it</strong>. The point is to catch something
+      that's already inside poking around. Not bad for a board that was collecting dust.
+    </p>
+</div>
+</section>
+<section class="article-footer"><div class="wrap"><div class="article-nav"><a href="2026-11-09-cve-2026-123158-sshole-openssh.html">← SSHole (CVE-2026-123158) — OpenSSH Auth Bypass on Alpine / musl Linux</a><span></span></div></div></section>
+<footer id="contact">
+<div class="wrap">
+<div class="contact-inner">
+<h2>Want to talk about security, infra, or 40k lore?</h2>
+<div class="contact-links">
+<a href="mailto:adel.de-la-llave.ramadan@ciberdefensa.uk">adel.de-la-llave.ramadan@ciberdefensa.uk</a>
+<a href="https://ciberdefensa.uk" rel="noreferrer noopener" target="_blank">ciberdefensa.uk</a>
+<a href="https://github.com/kiraitachi">github</a>
+<a href="https://www.linkedin.com/in/adel-de-la-llave/">linkedin</a>
+</div>
+</div>
+<div class="footer-bottom">
+<span style="display:inline-flex;align-items:center;gap:10px"><img alt="" aria-hidden="true" height="28" src="/images/ciberdefensa-icon.svg" style="display:block;flex-shrink:0" width="28"/> © 2026 Adel. Built by hand, not a template.</span>
+<span>Madrid, ES</span>
+</div>
+</div>
+</footer>
+</body>
+</html>
